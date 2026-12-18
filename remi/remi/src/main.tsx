@@ -10,12 +10,12 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | 
     return { error };
   }
   render() {
-    if (this.state.error) {
+    if (this.state.error instanceof Error) {
       return (
         <div className="flex min-h-screen items-center justify-center p-8 text-center">
           <div>
             <h1 className="text-lg font-semibold">Something went wrong</h1>
-            <p className="mt-2 text-sm text-muted-foreground">{(this.state.error as Error).message}</p>
+            <p className="mt-2 text-sm text-muted-foreground">{this.state.error.message}</p>
             <button className="mt-4 text-sm underline" onClick={() => this.setState({ error: null })}>
               Try again
             </button>

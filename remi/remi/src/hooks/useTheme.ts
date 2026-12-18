@@ -8,7 +8,9 @@ const getPreferredTheme = (): Theme => {
   try {
     const stored = localStorage.getItem(STORAGE_KEY) as Theme | null;
     if (stored === "light" || stored === "dark") return stored;
-  } catch {}
+  } catch {
+    // localStorage unavailable — fall through to system preference.
+  }
   const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   return prefersDark ? "dark" : "light";
 };
@@ -26,7 +28,9 @@ export const useTheme = () => {
     applyThemeClass(theme);
     try {
       localStorage.setItem(STORAGE_KEY, theme);
-    } catch {}
+    } catch {
+      // localStorage unavailable — ignore persistence failure.
+    }
   }, [theme]);
 
   // Sync if system preference changes and user hasn't explicitly set one this session
@@ -38,7 +42,9 @@ export const useTheme = () => {
         if (stored !== "light" && stored !== "dark") {
           setThemeState(e.matches ? "dark" : "light");
         }
-      } catch {}
+      } catch {
+        // localStorage unavailable — ignore sync failure.
+      }
     };
     if (mql.addEventListener) mql.addEventListener("change", handler);
     else mql.addListener(handler);

@@ -449,5 +449,26 @@ class TestCcToOtlp(unittest.TestCase):
         self.assertEqual(out1, out2)
 
 
+class TestSendUsesApiKey(unittest.TestCase):
+    def test_main_passes_cli_key_to_every_batch(self):
+        from unittest import mock
+        import cc_to_otlp
+        with tempfile.TemporaryDirectory() as d:
+            proj = os.path.join(d, "proj")
+            os.makedirs(proj)
+            with open(os.path.join(proj, "s.jsonl"), "w") as f:
+                for line in make_synthetic_transcript():
+                    f.write(json.dumps(line) + "\n")
+            argv = ["cc_to_otlp.py", "--dir", d, "--key", "secret-key", "--endpoint", "http://x/v1/traces"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(cc_to_otlp, "send_batch", return_value=True) as sb:
+                with self.assertRaises(SystemExit) as cm:
+                    cc_to_otlp.main()
+            self.assertEqual(cm.exception.code, 0)
+            self.assertGreater(sb.call_count, 0)
+            for call in sb.call_args_list:
+                self.assertEqual(call.args[1], "secret-key")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,10 @@ from cc_to_otlp import (
 
 
 def make_synthetic_transcript():
-    """Create a minimal but realistic Claude Code session transcript."""
+    """Create a minimal but realistic Claude Code session transcript.
+
+    Note: assistant lines carry message.id; here each message has one line.
+    """
     lines = [
         # System message (should be ignored for span building but sets metadata)
         {
@@ -61,8 +64,10 @@ def make_synthetic_transcript():
             "version": "1.0.42",
             "isSidechain": False,
             "message": {
+                "id": "msg_001",
                 "role": "assistant",
                 "model": "claude-sonnet-4-5",
+                "stop_reason": "tool_use",
                 "usage": {
                     "input_tokens": 1500,
                     "output_tokens": 200,
@@ -115,8 +120,10 @@ def make_synthetic_transcript():
             "version": "1.0.42",
             "isSidechain": False,
             "message": {
+                "id": "msg_002",
                 "role": "assistant",
                 "model": "claude-sonnet-4-5",
+                "stop_reason": "end_turn",
                 "usage": {
                     "input_tokens": 2000,
                     "output_tokens": 300,
@@ -180,7 +187,10 @@ class TestCcToOtlp(unittest.TestCase):
         self.assertEqual(sess.version, "1.0.42")
         self.assertEqual(sess.cwd, "/home/user/myproject")
         self.assertEqual(sess.git_branch, "main")
-        self.assertEqual(len(sess.assistant_messages), 2)
+        # Messages are now grouped by message.id
+        self.assertEqual(len(sess.messages), 2)
+        self.assertIn("msg_001", sess.messages)
+        self.assertIn("msg_002", sess.messages)
         self.assertIn("toolu_01", sess.tool_results)
 
     def test_build_session_spans_structure(self):
@@ -218,7 +228,10 @@ class TestCcToOtlp(unittest.TestCase):
             self.assertEqual(llm["parentSpanId"], root["spanId"])
             attrs = {a["key"]: a["value"] for a in llm["attributes"]}
             self.assertEqual(attrs["gen_ai.request.model"]["stringValue"], "claude-sonnet-4-5")
+            self.assertEqual(attrs["gen_ai.response.model"]["stringValue"], "claude-sonnet-4-5")
             self.assertEqual(attrs["gen_ai.system"]["stringValue"], "anthropic")
+            self.assertEqual(attrs["gen_ai.provider.name"]["stringValue"], "anthropic")
+            self.assertEqual(attrs["gen_ai.operation.name"]["stringValue"], "chat")
             self.assertIn("gen_ai.usage.input_tokens", attrs)
             self.assertIn("gen_ai.usage.output_tokens", attrs)
             self.assertIn("gen_ai.usage.cache_read_input_tokens", attrs)
@@ -226,16 +239,23 @@ class TestCcToOtlp(unittest.TestCase):
             self.assertIn("input_tokens", attrs)
             self.assertIn("output_tokens", attrs)
             self.assertIn("cache_read_tokens", attrs)
+            # finish_reasons present when stop_reason known
+            fr = attrs.get("gen_ai.response.finish_reasons")
+            self.assertIsNotNone(fr)
+            self.assertIn(fr["arrayValue"]["values"][0]["stringValue"], ("tool_use", "end_turn"))
 
         # Tool span
         tool_spans = [s for s in spans if s["name"] == "claude_code.tool"]
         self.assertEqual(len(tool_spans), 1)
         tool = tool_spans[0]
         self.assertEqual(tool["kind"], 3)  # CLIENT
-        self.assertEqual(tool["parentSpanId"], root["spanId"])
+        # Tool is parented to its message's llm span, not the root
+        self.assertEqual(tool["parentSpanId"], llm_spans[0]["spanId"])
         attrs = {a["key"]: a["value"] for a in tool["attributes"]}
         self.assertEqual(attrs["span.type"]["stringValue"], "tool")
         self.assertEqual(attrs["tool_name"]["stringValue"], "read_file")
+        self.assertEqual(attrs["gen_ai.operation.name"]["stringValue"], "execute_tool")
+        self.assertEqual(attrs["gen_ai.tool.name"]["stringValue"], "read_file")
 
         # Tool duration should reflect the tool_result timestamp
         # Tool starts at 10:00:05, result at 10:00:07 => 2 seconds
@@ -261,8 +281,8 @@ class TestCcToOtlp(unittest.TestCase):
         sessions = load_transcripts(self.tmpdir, since="2024-01-15T10:00:06.000Z")
         sess = sessions["test-session-abc"]
         # Only the second assistant message (at 10:00:10) should remain
-        self.assertEqual(len(sess.assistant_messages), 1)
-        self.assertEqual(sess.assistant_messages[0]["uuid"], "asst-002")
+        self.assertEqual(len(sess.messages), 1)
+        self.assertIn("msg_002", sess.messages)
 
     def test_no_full_prompts_in_attributes(self):
         """No attribute should contain the full prompt text."""
@@ -291,6 +311,142 @@ class TestCcToOtlp(unittest.TestCase):
             f.write("\n")  # empty line
         sessions = load_transcripts(self.tmpdir)
         self.assertIn("test-session-abc", sessions)
+
+    # ── Issue #4 specific tests ───────────────────────────────────────────────
+
+    def test_one_message_multiple_lines_counts_once(self):
+        """A single message.id spread over 4 content-block lines with identical
+        usage must yield exactly ONE llm span with tokens counted once."""
+        tmpdir = tempfile.mkdtemp()
+        try:
+            msg_id = "msg_multi"
+            usage = {
+                "input_tokens": 1000,
+                "output_tokens": 500,
+                "cache_read_input_tokens": 200,
+                "cache_creation_input_tokens": 50,
+            }
+            base = {
+                "type": "assistant",
+                "sessionId": "sess-multi",
+                "cwd": "/tmp/proj",
+                "version": "1.0",
+                "message": {
+                    "id": msg_id,
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "usage": dict(usage),
+                },
+            }
+            blocks = [
+                {"type": "thinking", "thinking": "step 1"},
+                {"type": "text", "text": "here is some text"},
+                {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {}},
+                {"type": "tool_use", "id": "toolu_b", "name": "write_file", "input": {}},
+            ]
+            ts_base = "2024-01-15T10:00:0%d.000Z"
+            lines = []
+            for i, block in enumerate(blocks):
+                line = dict(base)
+                line["timestamp"] = ts_base % i
+                line["uuid"] = f"line-{i}"
+                line["message"] = dict(base["message"])
+                line["message"]["content"] = [block]
+                lines.append(line)
+
+            with open(os.path.join(tmpdir, "multi.jsonl"), "w") as f:
+                for l in lines:
+                    f.write(json.dumps(l) + "\n")
+
+            sessions = load_transcripts(tmpdir)
+            sess = sessions["sess-multi"]
+            # Grouped into one message
+            self.assertEqual(len(sess.messages), 1)
+            self.assertIn(msg_id, sess.messages)
+
+            rs = build_session_spans(sess)
+            spans = rs["scopeSpans"][0]["spans"]
+            llm_spans = [s for s in spans if s["name"] == "claude_code.llm_request"]
+            self.assertEqual(len(llm_spans), 1)
+
+            attrs = {a["key"]: a["value"] for a in llm_spans[0]["attributes"]}
+            self.assertEqual(attrs["gen_ai.usage.input_tokens"]["intValue"], 1000)
+            self.assertEqual(attrs["gen_ai.usage.output_tokens"]["intValue"], 500)
+            self.assertEqual(attrs["gen_ai.usage.cache_read_input_tokens"]["intValue"], 200)
+
+            # Span covers earliest..latest line timestamp
+            start_ns = int(llm_spans[0]["startTimeUnixNano"])
+            end_ns = int(llm_spans[0]["endTimeUnixNano"])
+            self.assertLessEqual(start_ns, parse_iso_to_ns(ts_base % 0))
+            self.assertGreaterEqual(end_ns, parse_iso_to_ns(ts_base % 3))
+
+            # Both tool uses present, parented to the llm span
+            tool_spans = [s for s in spans if s["name"] == "claude_code.tool"]
+            self.assertEqual(len(tool_spans), 2)
+            for t in tool_spans:
+                self.assertEqual(t["parentSpanId"], llm_spans[0]["spanId"])
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir)
+
+    def test_span_ids_unique_across_sessions(self):
+        """Span ids must be unique across a multi-session fixture."""
+        tmpdir = tempfile.mkdtemp()
+        try:
+            for sid in ("sess-a", "sess-b"):
+                lines = [
+                    {
+                        "type": "system",
+                        "timestamp": "2024-01-15T10:00:00.000Z",
+                        "sessionId": sid,
+                        "uuid": f"sys-{sid}",
+                        "cwd": "/tmp/proj",
+                        "version": "1.0",
+                    },
+                    {
+                        "type": "assistant",
+                        "timestamp": "2024-01-15T10:00:01.000Z",
+                        "sessionId": sid,
+                        "uuid": f"asst-{sid}",
+                        "message": {
+                            "id": "msg_shared_id",  # same message id in both sessions!
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-5",
+                            "usage": {"input_tokens": 10, "output_tokens": 5},
+                            "content": [
+                                {"type": "tool_use", "id": "toolu_shared", "name": "read_file", "input": {}}
+                            ],
+                        },
+                    },
+                ]
+                with open(os.path.join(tmpdir, f"{sid}.jsonl"), "w") as f:
+                    for l in lines:
+                        f.write(json.dumps(l) + "\n")
+
+            sessions = load_transcripts(tmpdir)
+            all_span_ids = []
+            for sid in sorted(sessions.keys()):
+                rs = build_session_spans(sessions[sid])
+                for s in rs["scopeSpans"][0]["spans"]:
+                    all_span_ids.append(s["spanId"])
+
+            self.assertEqual(len(all_span_ids), len(set(all_span_ids)),
+                             f"duplicate span ids: {all_span_ids}")
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir)
+
+    def test_output_byte_identical_on_rerun(self):
+        """Running the conversion twice gives byte-identical output."""
+        sessions1 = load_transcripts(self.tmpdir)
+        rs1 = [build_session_spans(sessions1[k]) for k in sorted(sessions1)]
+        out1 = json.dumps({"resourceSpans": rs1}, indent=2, sort_keys=True)
+
+        sessions2 = load_transcripts(self.tmpdir)
+        rs2 = [build_session_spans(sessions2[k]) for k in sorted(sessions2)]
+        out2 = json.dumps({"resourceSpans": rs2}, indent=2, sort_keys=True)
+
+        self.assertEqual(out1, out2)
 
 
 if __name__ == "__main__":

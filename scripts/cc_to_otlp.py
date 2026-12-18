@@ -4,12 +4,14 @@
 Reads Claude Code session files (default ~/.claude/projects, recursive), builds
 one OTLP trace per session with:
   - a root span "claude_code.session" covering the full session duration
-  - one child span per assistant message ("claude_code.llm_request") with token usage
-  - one child span per tool_use ("claude_code.tool"), with duration if the matching
-    tool_result is found
+  - one child span per assistant API message ("claude_code.llm_request") with token usage
+    (Claude Code writes one JSONL line per content block of the same message;
+    lines are grouped by message.id so usage is counted exactly once)
+  - one child span per tool_use ("claude_code.tool"), parented to its message's
+    llm span, with duration if the matching tool_result is found
 
-Span/trace IDs are deterministic hashes of sessionId/uuid so re-running never
-duplicates data in Remi.
+Span/trace IDs are deterministic hashes of sessionId/message.id/tool_use id so
+re-running never duplicates data in Remi.
 
 Usage:
   python3 scripts/cc_to_otlp.py --dry-run
@@ -54,6 +56,14 @@ def attr_int(key: str, value: int) -> dict:
     return {"key": key, "value": {"intValue": value}}
 
 
+def attr_list(key: str, values: list) -> dict:
+    """Build an array-of-string attribute."""
+    return {
+        "key": key,
+        "value": {"arrayValue": {"values": [{"stringValue": str(v)} for v in values]}},
+    }
+
+
 def truncate(s: str, limit: int = MAX_TEXT_ATTR_LEN) -> str:
     if len(s) <= limit:
         return s
@@ -88,8 +98,91 @@ class SessionData:
         self.git_branch = ""
         self.first_ts_ns = None
         self.last_ts_ns = None
-        self.assistant_messages = []  # list of dicts
+        # Grouped by message.id: msg_id -> aggregated message dict
+        self.messages = {}
         self.tool_results = {}  # tool_use_id -> {timestamp, ts_ns, content}
+
+
+USAGE_FIELDS = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+]
+
+
+def _merge_message(sess: SessionData, msg_id: str, obj: dict, ts_ns: int):
+    """Merge one assistant JSONL line into its message group (by message.id)."""
+    msg = obj.get("message", {})
+    model = msg.get("model", "")
+    usage = msg.get("usage", {}) or {}
+    stop_reason = msg.get("stop_reason")
+    content = msg.get("content", [])
+
+    text_parts = []
+    thinking_parts = []
+    tool_uses = []
+
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "text":
+                text_parts.append(item.get("text", ""))
+            elif item_type == "thinking":
+                thinking_parts.append(item.get("thinking", ""))
+            elif item_type == "tool_use":
+                tool_uses.append({
+                    "id": item.get("id", ""),
+                    "name": item.get("name", ""),
+                    "input": item.get("input", {}),
+                })
+
+    entry = sess.messages.setdefault(msg_id, {
+        "message_id": msg_id,
+        "ts_min_ns": ts_ns,
+        "ts_max_ns": ts_ns,
+        "model": model,
+        "stop_reason": stop_reason,
+        "usage": {},
+        "text_parts": [],
+        "thinking_parts": [],
+        "tool_uses": [],
+    })
+
+    # Update time range
+    if ts_ns < entry["ts_min_ns"]:
+        entry["ts_min_ns"] = ts_ns
+    if ts_ns > entry["ts_max_ns"]:
+        entry["ts_max_ns"] = ts_ns
+
+    # Keep first non-empty model / stop_reason seen
+    if model and not entry["model"]:
+        entry["model"] = model
+    if stop_reason and not entry["stop_reason"]:
+        entry["stop_reason"] = stop_reason
+
+    # Usage: take the maximum of each numeric field across lines
+    # (streaming records can carry partial early values)
+    for k in USAGE_FIELDS:
+        v = usage.get(k)
+        if isinstance(v, (int, float)):
+            cur = entry["usage"].get(k)
+            if cur is None or v > cur:
+                entry["usage"][k] = v
+
+    # Accumulate content parts (dedupe identical blocks that repeat across lines)
+    for t in text_parts:
+        if t and t not in entry["text_parts"]:
+            entry["text_parts"].append(t)
+    for t in thinking_parts:
+        if t and t not in entry["thinking_parts"]:
+            entry["thinking_parts"].append(t)
+    for tu in tool_uses:
+        tid = tu.get("id", "")
+        if tid and all(x["id"] != tid for x in entry["tool_uses"]):
+            entry["tool_uses"].append(tu)
 
 
 def load_transcripts(dir_path: str, since: str = None):
@@ -157,43 +250,14 @@ def load_transcripts(dir_path: str, since: str = None):
                             sess.last_ts_ns = ts_ns
 
                         msg_type = obj.get("type")
-                        uuid = obj.get("uuid", "")
 
                         if msg_type == "assistant":
                             msg = obj.get("message", {})
-                            model = msg.get("model", "")
-                            usage = msg.get("usage", {})
-                            content = msg.get("content", [])
-
-                            tool_uses = []
-                            text_parts = []
-                            thinking_parts = []
-
-                            if isinstance(content, list):
-                                for item in content:
-                                    if not isinstance(item, dict):
-                                        continue
-                                    item_type = item.get("type")
-                                    if item_type == "text":
-                                        text_parts.append(item.get("text", ""))
-                                    elif item_type == "thinking":
-                                        thinking_parts.append(item.get("thinking", ""))
-                                    elif item_type == "tool_use":
-                                        tool_uses.append({
-                                            "id": item.get("id", ""),
-                                            "name": item.get("name", ""),
-                                            "input": item.get("input", {}),
-                                        })
-
-                            sess.assistant_messages.append({
-                                "uuid": uuid,
-                                "ts_ns": ts_ns,
-                                "model": model,
-                                "usage": usage,
-                                "text": "\n".join(text_parts)[:MAX_TEXT_ATTR_LEN],
-                                "thinking": "\n".join(thinking_parts)[:MAX_TEXT_ATTR_LEN],
-                                "tool_uses": tool_uses,
-                            })
+                            msg_id = msg.get("id") or ""
+                            if not msg_id:
+                                # Fallback for older formats without message.id
+                                msg_id = obj.get("uuid", "") or f"no-id-{len(sess.messages)}"
+                            _merge_message(sess, msg_id, obj, ts_ns)
 
                         elif msg_type == "user":
                             msg = obj.get("message", {})
@@ -245,6 +309,8 @@ def build_span(
         for k, v in attributes.items():
             if isinstance(v, int):
                 s["attributes"].append(attr_int(k, v))
+            elif isinstance(v, list):
+                s["attributes"].append(attr_list(k, v))
             else:
                 s["attributes"].append(attr_str(k, str(v)))
     return s
@@ -286,25 +352,30 @@ def build_session_spans(sess: SessionData) -> dict:
         attributes=root_attrs,
     ))
 
-    # LLM request spans and tool spans
-    for msg in sess.assistant_messages:
+    # LLM request spans and tool spans — one llm span per message.id
+    for msg_id in sorted(sess.messages.keys()):
+        msg = sess.messages[msg_id]
         usage = msg.get("usage", {})
         input_tokens = usage.get("input_tokens", 0)
         output_tokens = usage.get("output_tokens", 0)
         cache_read = usage.get("cache_read_input_tokens", 0)
         cache_creation = usage.get("cache_creation_input_tokens", 0)
 
-        llm_span_id = hex_id_from_string(f"llm:{msg['uuid']}", 8)
+        # Span id derived from session + message.id (unique across sessions)
+        llm_span_id = hex_id_from_string(f"llm:{sess.session_id}:{msg_id}", 8)
 
-        # LLM request span — nominal 1s duration (we don't know when response ended)
-        llm_start = msg["ts_ns"]
-        llm_end = llm_start + NS
+        # Duration spans the actual recorded lines for this message
+        llm_start = msg["ts_min_ns"]
+        llm_end = msg["ts_max_ns"]
 
         llm_attrs = {
             "session.id": sess.session_id,
             "gen_ai.conversation.id": sess.session_id,
-            "gen_ai.request.model": msg.get("model", ""),
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": "anthropic",
             "gen_ai.system": "anthropic",
+            "gen_ai.request.model": msg.get("model", ""),
+            "gen_ai.response.model": msg.get("model", ""),
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_read_tokens": cache_read,
@@ -314,6 +385,9 @@ def build_session_spans(sess: SessionData) -> dict:
         }
         if cache_creation:
             llm_attrs["cache_creation_input_tokens"] = cache_creation
+        stop_reason = msg.get("stop_reason")
+        if stop_reason:
+            llm_attrs["gen_ai.response.finish_reasons"] = [stop_reason]
 
         spans.append(build_span(
             "claude_code.llm_request",
@@ -326,14 +400,15 @@ def build_session_spans(sess: SessionData) -> dict:
             attributes=llm_attrs,
         ))
 
-        # Tool use spans
+        # Tool use spans — parented to this message's llm span
         for tool in msg.get("tool_uses", []):
             tool_id = tool.get("id", "")
             tool_name = tool.get("name", "")
-            tool_span_id = hex_id_from_string(f"tool:{tool_id}", 8)
+            # Span id derived from session + tool_use id (toolu_...), unique across sessions
+            tool_span_id = hex_id_from_string(f"tool:{sess.session_id}:{tool_id}", 8)
 
-            tool_start = msg["ts_ns"]
-            tool_end = tool_start + NS  # default 1s
+            tool_start = msg["ts_min_ns"]
+            tool_end = msg["ts_max_ns"]  # default: within the message window
 
             # Look for matching tool_result to compute actual duration
             result = sess.tool_results.get(tool_id)
@@ -346,6 +421,8 @@ def build_session_spans(sess: SessionData) -> dict:
                 "session.id": sess.session_id,
                 "gen_ai.conversation.id": sess.session_id,
                 "span.type": "tool",
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.tool.name": tool_name,
                 "tool_name": tool_name,
             }
 
@@ -356,7 +433,7 @@ def build_session_spans(sess: SessionData) -> dict:
                 end_ns=tool_end,
                 trace_id=trace_id,
                 span_id=tool_span_id,
-                parent_id=root_span_id,
+                parent_id=llm_span_id,
                 attributes=tool_attrs,
             ))
 

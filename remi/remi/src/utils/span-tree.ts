@@ -16,10 +16,12 @@ export function buildSpanTree(spans: Span[]): SpanNode[] {
 
   const roots: SpanNode[] = [];
   for (const span of spans) {
-    const node = nodeMap.get(span.span_id)!;
+    const node = nodeMap.get(span.span_id);
+    if (!node) continue;
     const parentId = span.parent_span_id;
     if (parentId && nodeMap.has(parentId)) {
-      nodeMap.get(parentId)!.children.push(node);
+      const parent = nodeMap.get(parentId);
+      if (parent) parent.children.push(node);
     } else {
       roots.push(node);
     }

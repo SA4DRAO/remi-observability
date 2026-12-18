@@ -147,18 +147,18 @@ function cannedVerdict(spanId: string): SpanAnalysisResponse {
   };
 }
 
-export async function demoRequest(method: "get" | "post", path: string, params: Params = {}, body?: unknown) {
+export async function demoRequest<T>(method: "get" | "post", path: string, params: Params = {}, body?: unknown): Promise<T> {
   const b = await loadBundle();
   const p = path.replace(/\/+$/, "");
 
   if (method === "post") {
     if (p.endsWith("/analyze-span")) {
       const spanId = String((body as { spanId?: string } | undefined)?.spanId ?? "");
-      return envelope(b.analysis[spanId] ?? cannedVerdict(spanId));
+      return envelope(b.analysis[spanId] ?? cannedVerdict(spanId)) as T;
     }
     if (p.endsWith("/versions/sample-judge")) {
       const req = body as { agent?: string; version?: string } | undefined;
-      return envelope({ agent: req?.agent ?? "", version: req?.version ?? "", candidates: 0, judged: 0 });
+      return envelope({ agent: req?.agent ?? "", version: req?.version ?? "", candidates: 0, judged: 0 }) as T;
     }
     throw new Error("This action is disabled in the demo.");
   }
@@ -167,16 +167,16 @@ export async function demoRequest(method: "get" | "post", path: string, params: 
   if (p === "/api/v1/analytics" || p === "/api/v1/analytics/versions") {
     const key = `${params.agent_id ?? ""}|${windowKey(params, b.windows)}`;
     const store = p.endsWith("/versions") ? b.versions : b.analytics;
-    return envelope(store[key] ?? (p.endsWith("/versions") ? [] : store[`|${windowKey(params, b.windows)}`]));
+    return envelope(store[key] ?? (p.endsWith("/versions") ? [] : store[`|${windowKey(params, b.windows)}`])) as T;
   }
 
   // ── Spans: search + attributes (before the /:id routes, which would match) ─
   if (p === "/api/v1/sessions/spans/search") {
-    return envelope(searchSpans(b, String(params.q ?? ""), Number(params.limit ?? 30)));
+    return envelope(searchSpans(b, String(params.q ?? ""), Number(params.limit ?? 30))) as T;
   }
   const attrMatch = p.match(/^\/api\/v1\/sessions\/spans\/([^/]+)\/attributes$/);
   if (attrMatch) {
-    return envelope({ span_id: attrMatch[1], attributes: b.attributes[attrMatch[1]] ?? {} });
+    return envelope({ span_id: attrMatch[1], attributes: b.attributes[attrMatch[1]] ?? {} }) as T;
   }
 
   // ── Sessions ──────────────────────────────────────────────────────────────
@@ -187,14 +187,14 @@ export async function demoRequest(method: "get" | "post", path: string, params: 
     if (params.date_from) rows = rows.filter((s) => s.started_at >= String(params.date_from));
     if (params.date_to) rows = rows.filter((s) => s.started_at <= `${params.date_to}T23:59:59Z`);
     const { page, pagination } = paginate(rows, params);
-    return envelope({ sessions: page, pagination });
+    return envelope({ sessions: page, pagination }) as T;
   }
 
   const analysisMatch = p.match(/^\/api\/v1\/sessions\/[^/]+\/spans\/([^/]+)\/analysis$/);
   if (analysisMatch) {
     const stored = b.analysis[analysisMatch[1]];
     if (!stored) throw new Error("No stored verdict for this span.");
-    return envelope(stored);
+    return envelope(stored) as T;
   }
 
   const spansMatch = p.match(/^\/api\/v1\/sessions\/([^/]+)\/spans$/);
@@ -202,19 +202,19 @@ export async function demoRequest(method: "get" | "post", path: string, params: 
     let rows = b.spans[spansMatch[1]] ?? [];
     if (params.kind) rows = rows.filter((s) => s.kind === params.kind);
     const { page, pagination } = paginate(rows, { ...params, limit: params.limit ?? 200 });
-    return envelope({ spans: page, pagination });
+    return envelope({ spans: page, pagination }) as T;
   }
 
   const metricsMatch = p.match(/^\/api\/v1\/sessions\/([^/]+)\/system-metrics$/);
   if (metricsMatch) {
-    return envelope({ metrics: b.metrics[metricsMatch[1]] ?? [] });
+    return envelope({ metrics: b.metrics[metricsMatch[1]] ?? [] }) as T;
   }
 
   const detailMatch = p.match(/^\/api\/v1\/sessions\/([^/]+)$/);
   if (detailMatch) {
     const detail = b.details[detailMatch[1]];
     if (!detail) throw new Error("Session not in the demo snapshot.");
-    return envelope(detail);
+    return envelope(detail) as T;
   }
 
   throw new Error(`Not available in the demo: ${p}`);

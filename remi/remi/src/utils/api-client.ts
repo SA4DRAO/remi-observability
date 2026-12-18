@@ -6,6 +6,16 @@ import { config } from "../config/env";
 import { logger } from "./logger";
 import { DEMO_MODE, demoRequest } from "./demo-data";
 
+interface RequestMetadata {
+  startedAt: number;
+  requestId: string;
+}
+
+type TrackedRequestConfig = InternalAxiosRequestConfig & { metadata?: RequestMetadata };
+
+const isTrackedRequestConfig = (value: unknown): value is TrackedRequestConfig =>
+  typeof value === "object" && value !== null && "metadata" in value;
+
 class ApiClient {
   private client: AxiosInstance;
 
@@ -30,7 +40,7 @@ class ApiClient {
       const requestId = this.createRequestId();
       const startedAt = Date.now();
       request.headers.set('x-request-id', requestId);
-      (request as InternalAxiosRequestConfig & { metadata?: { startedAt: number; requestId: string } }).metadata = {
+      (request as TrackedRequestConfig).metadata = {
         startedAt,
         requestId,
       };
@@ -50,7 +60,7 @@ class ApiClient {
     // Response logging and error handling
     this.client.interceptors.response.use(
       (response: AxiosResponse) => {
-        const metadata = (response.config as InternalAxiosRequestConfig & { metadata?: { startedAt: number; requestId: string } }).metadata;
+        const metadata = isTrackedRequestConfig(response.config) ? response.config.metadata : undefined;
         logger.debug("HTTP response", {
           requestId: metadata?.requestId,
           status: response.status,
@@ -62,7 +72,7 @@ class ApiClient {
       },
       (error: AxiosError) => {
         const status = error?.response?.status;
-        const cfg = error?.config as (InternalAxiosRequestConfig & { metadata?: { startedAt: number; requestId: string } }) | undefined;
+        const cfg = isTrackedRequestConfig(error?.config) ? error.config : undefined;
         const url = cfg?.url;
         logger.error("HTTP error", {
           requestId: cfg?.metadata?.requestId,
@@ -86,7 +96,7 @@ class ApiClient {
   // hooks, pages, components — is unaware there is no backend.
   async get<T>(endpoint: string, configOverrides?: AxiosRequestConfig): Promise<T> {
     if (DEMO_MODE) {
-      return (await demoRequest("get", endpoint, configOverrides?.params ?? {})) as T;
+      return await demoRequest<T>("get", endpoint, configOverrides?.params ?? {});
     }
     const res = await this.client.get<T>(endpoint, configOverrides);
     return res.data;
@@ -94,7 +104,7 @@ class ApiClient {
 
   async post<T>(endpoint: string, data?: unknown, configOverrides?: AxiosRequestConfig): Promise<T> {
     if (DEMO_MODE) {
-      return (await demoRequest("post", endpoint, configOverrides?.params ?? {}, data)) as T;
+      return await demoRequest<T>("post", endpoint, configOverrides?.params ?? {}, data);
     }
     const res = await this.client.post<T>(endpoint, data, configOverrides);
     return res.data;

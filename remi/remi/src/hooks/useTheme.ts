@@ -4,10 +4,12 @@ type Theme = "light" | "dark";
 
 const STORAGE_KEY = "theme";
 
+const isTheme = (value: string): value is Theme => value === "light" || value === "dark";
+
 const getPreferredTheme = (): Theme => {
   try {
-    const stored = localStorage.getItem(STORAGE_KEY) as Theme | null;
-    if (stored === "light" || stored === "dark") return stored;
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored !== null && isTheme(stored)) return stored;
   } catch {
     // localStorage unavailable — fall through to system preference.
   }
@@ -38,8 +40,8 @@ export const useTheme = () => {
     const mql = window.matchMedia("(prefers-color-scheme: dark)");
     const handler = (e: MediaQueryListEvent) => {
       try {
-        const stored = localStorage.getItem(STORAGE_KEY) as Theme | null;
-        if (stored !== "light" && stored !== "dark") {
+        const stored = localStorage.getItem(STORAGE_KEY);
+        if (stored === null || !isTheme(stored)) {
           setThemeState(e.matches ? "dark" : "light");
         }
       } catch {

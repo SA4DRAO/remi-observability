@@ -47,7 +47,7 @@ export function GlobalSearch({ onSessionSelect }: GlobalSearchProps) {
   useEffect(() => {
     if (!open) return;
     const handler = (e: MouseEvent) => {
-      if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
+      if (e.target instanceof Node && panelRef.current && !panelRef.current.contains(e.target)) {
         setOpen(false);
       }
     };

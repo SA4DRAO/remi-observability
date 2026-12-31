@@ -6,6 +6,13 @@ import { config } from "../config/env";
 import { logger } from "./logger";
 import { DEMO_MODE, demoRequest } from "./demo-data";
 
+declare module "axios" {
+  // Set by the request interceptor below, read back by the response logger.
+  interface InternalAxiosRequestConfig {
+    metadata?: { startedAt: number; requestId: string };
+  }
+}
+
 class ApiClient {
   private client: AxiosInstance;
 
@@ -30,7 +37,7 @@ class ApiClient {
       const requestId = this.createRequestId();
       const startedAt = Date.now();
       request.headers.set('x-request-id', requestId);
-      (request as InternalAxiosRequestConfig & { metadata?: { startedAt: number; requestId: string } }).metadata = {
+      request.metadata = {
         startedAt,
         requestId,
       };
@@ -50,7 +57,7 @@ class ApiClient {
     // Response logging and error handling
     this.client.interceptors.response.use(
       (response: AxiosResponse) => {
-        const metadata = (response.config as InternalAxiosRequestConfig & { metadata?: { startedAt: number; requestId: string } }).metadata;
+        const metadata = response.config.metadata;
         logger.debug("HTTP response", {
           requestId: metadata?.requestId,
           status: response.status,
@@ -62,7 +69,7 @@ class ApiClient {
       },
       (error: AxiosError) => {
         const status = error?.response?.status;
-        const cfg = error?.config as (InternalAxiosRequestConfig & { metadata?: { startedAt: number; requestId: string } }) | undefined;
+        const cfg = error?.config;
         const url = cfg?.url;
         logger.error("HTTP error", {
           requestId: cfg?.metadata?.requestId,
@@ -82,11 +89,16 @@ class ApiClient {
     );
   }
 
+  // The fixture is trusted to match T, exactly as axios trusts the server's body.
+  private async demo<T>(method: "get" | "post", endpoint: string, overrides?: AxiosRequestConfig, data?: unknown): Promise<T> {
+    return (await demoRequest(method, endpoint, overrides?.params ?? {}, data)) as T;
+  }
+
   // Demo mode short-circuits here rather than in each hook, so every caller —
   // hooks, pages, components — is unaware there is no backend.
   async get<T>(endpoint: string, configOverrides?: AxiosRequestConfig): Promise<T> {
     if (DEMO_MODE) {
-      return (await demoRequest("get", endpoint, configOverrides?.params ?? {})) as T;
+      return this.demo<T>("get", endpoint, configOverrides);
     }
     const res = await this.client.get<T>(endpoint, configOverrides);
     return res.data;
@@ -94,7 +106,7 @@ class ApiClient {
 
   async post<T>(endpoint: string, data?: unknown, configOverrides?: AxiosRequestConfig): Promise<T> {
     if (DEMO_MODE) {
-      return (await demoRequest("post", endpoint, configOverrides?.params ?? {}, data)) as T;
+      return this.demo<T>("post", endpoint, configOverrides, data);
     }
     const res = await this.client.post<T>(endpoint, data, configOverrides);
     return res.data;

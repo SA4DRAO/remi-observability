@@ -554,20 +554,20 @@ def main():
         # Reconstruct resourceSpans for this batch
         batch_rs = {}
         for rs, scope, span in batch:
-            key = id(rs)
-            if key not in batch_rs:
-                batch_rs[key] = {
+            rs_key = id(rs)
+            if rs_key not in batch_rs:
+                batch_rs[rs_key] = {
                     "resource": rs["resource"],
                     "scopeSpans": [],
                 }
             found = False
-            for ss in batch_rs[key]["scopeSpans"]:
+            for ss in batch_rs[rs_key]["scopeSpans"]:
                 if ss["scope"] == scope:
                     ss["spans"].append(span)
                     found = True
                     break
             if not found:
-                batch_rs[key]["scopeSpans"].append({"scope": scope, "spans": [span]})
+                batch_rs[rs_key]["scopeSpans"].append({"scope": scope, "spans": [span]})
 
         payload = {"resourceSpans": list(batch_rs.values())}
         n = len(batch)

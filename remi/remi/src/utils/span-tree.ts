@@ -18,10 +18,9 @@ export function buildSpanTree(spans: Span[]): SpanNode[] {
   for (const span of spans) {
     const node = nodeMap.get(span.span_id);
     if (!node) continue;
-    const parentId = span.parent_span_id;
-    if (parentId && nodeMap.has(parentId)) {
-      const parent = nodeMap.get(parentId);
-      if (parent) parent.children.push(node);
+    const parent = span.parent_span_id ? nodeMap.get(span.parent_span_id) : undefined;
+    if (parent) {
+      parent.children.push(node);
     } else {
       roots.push(node);
     }
